@@ -10,44 +10,51 @@ Kept in memory: it resets when the server restarts and is per process, which is 
 single-server deployment in docker-compose.yml; a multi-server deployment would keep it in the database.
 """
 
+import math
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 
 from server.config import settings
 
-_failures: dict[str, deque[float]] = defaultdict(deque)
+# Ordered by last failure so cleanup only visits expired keys and one live key.
+_failures: OrderedDict[str, deque[float]] = OrderedDict()
 _lock = threading.Lock()
 
 
-def _window() -> float:
-    return settings.login_window_minutes * 60
-
-
-def _prune(key: str, now: float) -> deque[float]:
-    q = _failures[key]
-    while q and now - q[0] > _window():
-        q.popleft()
-    return q
+def _expire(cutoff: float) -> None:
+    while _failures:
+        oldest = next(iter(_failures.values()))
+        if oldest[-1] > cutoff:
+            break
+        _failures.popitem(last=False)
 
 
 def retry_after(*keys: str) -> int | None:
-    """Seconds until a blocked key may try again, or None if none of the keys is blocked."""
-    now = time.monotonic()
+    """Seconds until every supplied key is below the failure threshold."""
     with _lock:
+        cutoff = time.monotonic() - settings.login_window_minutes * 60
+        _expire(cutoff)
+        limit = settings.login_max_failures
         waits = []
         for key in keys:
-            q = _prune(key, now)
-            if len(q) >= settings.login_max_failures:
-                waits.append(int(_window() - (now - q[0])) + 1)
-        return max(waits) if waits else None
+            q = _failures.get(key)
+            if q and limit > 0 and len(q) >= limit and q[-limit] > cutoff:
+                waits.append(math.ceil(q[-limit] - cutoff))
+        return max(waits, default=None)
 
 
 def failed(*keys: str) -> None:
-    now = time.monotonic()
     with _lock:
+        now = time.monotonic()
+        cutoff = now - settings.login_window_minutes * 60
+        _expire(cutoff)
         for key in keys:
-            _prune(key, now).append(now)
+            q = _failures.setdefault(key, deque())
+            while q and q[0] <= cutoff:
+                q.popleft()
+            q.append(now)
+            _failures.move_to_end(key)
 
 
 def succeeded(username_key: str) -> None:
