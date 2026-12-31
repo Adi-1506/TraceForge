@@ -1,25 +1,35 @@
 # TraceForge
 
-USB forensic investigation and device trust analysis. A live agent on each monitored machine reports USB connect/disconnect events to a central server, which profiles devices, detects identity anomalies (rules + explainable ML), scores risk and device trust, tags findings with MITRE ATT&CK, keeps a tamper-evident evidence log, and groups related suspicious events into incidents. A React dashboard shows it all, behind investigator logins when they are switched on.
+[![CI](https://github.com/Adi-1506/TraceForge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Adi-1506/TraceForge/actions/workflows/ci.yml)
 
-```
-agent (Windows WMI events / Linux udev, libusb descriptors)
-   --POST /events/ingest (X-API-Key)--> FastAPI --> PostgreSQL
-                                          |-- fingerprint.py  structural fingerprint of the descriptor tree
-                                          |-- rules.py        facts about each event, matched by Sigma rules
-                                          |-- sigma.py        Sigma rule engine (rules in sigma_rules/*.yml)
-                                          |-- ml_model.py     Isolation Forest + SHAP, out-of-range check
-                                          |-- mitre.py        ATT&CK technique for each finding
-                                          |-- nist.py         NIST SP 800-30 scales and risk matrix
-                                          |-- risk.py         event and attachment risk, with recorded reasoning
-                                          |-- trust.py        device trust from its whole history
-                                          |-- correlate.py    incidents per machine, cases across machines
-                                          |-- integrity.py    SHA-256 hash chain over every event
-                                          '-- signing.py      RSA-PSS signatures on exports and attestations
-React dashboard <-- REST JSON + Bearer login (devices, trust, timelines, incidents, cases, audit log)
+TraceForge helps investigators answer a question about a familiar USB device. **What changed since the last time it connected?** A Windows or Linux agent records device events. The server compares USB descriptors and behaviour with earlier observations, then groups suspicious events into incidents for review in a React dashboard.
+
+[Docker demo](#docker-demo) · [Evaluation](#measuring-the-whole-pipeline) · [Known limits](#known-limits) · [API](#api)
+
+### Example investigation
+
+A device previously seen as storage reconnects as a keyboard. The server checks the new interface layout against the stored profile. An investigator can open the incident, review the timeline and see which rules contributed to the risk score.
+
+In the [documented synthetic evaluation](#measuring-the-whole-pipeline), the type switch opened an incident in **8 of 8 trials**. A missing serial number alone opened one in **0 of 8**. Run `python -m server.evaluate` after setup to repeat the comparison.
+
+### Architecture
+
+```mermaid
+flowchart TD
+    A[Windows or Linux agent] --> B[FastAPI ingestion]
+    B --> C[USB fingerprint and history]
+    C --> D[Sigma rules]
+    C --> E[Behavioural model]
+    D --> F[Risk scoring and incidents]
+    E --> F
+    F --> G[(PostgreSQL)]
+    G --> H[Investigation API]
+    H --> I[React dashboard]
 ```
 
-## Quick start (Docker, everything)
+## Docker demo
+
+Use a fresh demo database. The seed command resets its data.
 
 ```bash
 docker compose up -d --build
@@ -61,7 +71,7 @@ set TRACEFORGE_API_KEY=<same as the server's API_KEY>
 - **Enumeration:** after a device appears the agent waits 1.5 s, recording which interfaces appear, in what order and how long enumeration took.
 - **Real descriptors:** it then reads the device and configuration descriptors through libusb (`pyusb` + `libusb-package`, no driver changes needed): USB version, device class, every interface (class/subclass/protocol) and every endpoint (direction, transfer type, packet size).
 - **Offline queue:** events carry the time the OS reported them. If the server is unreachable they are kept in `~/.traceforge/spool.jsonl` and retried every 10 s, in order, across restarts.
-- **Encrypted spool:** each queued event is sealed with AES-256-GCM under a key derived (HKDF-SHA256) from the agent's API key and hostname (`agent/spool.py`), written atomically and owner-only. Nobody with access to the monitored PC can read the queue, and a line that was edited fails GCM authentication: it is moved to `spool.jsonl.rejected` with a warning and never sent. Without an API key the spool stays plaintext (the agent says so).
+- **Encrypted spool:** each queued event is sealed with AES-256-GCM under a key derived (HKDF-SHA256) from the agent's API key and hostname (`agent/spool.py`), written atomically and owner-only. The spool key depends on keeping the agent API key private. A line that fails authentication is moved to `spool.jsonl.rejected` with a warning and never sent. Without an API key the spool stays plaintext (the agent says so).
 - On Linux, reading descriptors works as a normal user; seeing events needs no extra permissions.
 - On Linux, install the agent extras for the keystroke-timing watch: `pip install -r requirements-agent.txt` (adds `evdev`, which needs the kernel headers: `apt install linux-headers-$(uname -r)` or your distro's equivalent). Without it the agent still runs and skips that watch. Windows needs nothing extra.
 
@@ -82,6 +92,10 @@ Trains on four weeks of synthetic normal usage, measures false alarms on two hel
 **Timezone**: everything is stored in UTC. `TIMEZONE` in `.env` (default `Asia/Kolkata`) defines "night" for the ML hour-of-day feature and the seeder; the dashboard shows times in the same zone (`VITE_TIMEZONE` to change it).
 
 ## How detection works
+
+<details>
+<summary>Rule catalogue, scoring rationale and detection methods</summary>
+
 
 Detection follows published standards rather than hand-picked points:
 
@@ -123,6 +137,8 @@ Likelihood and impact are still judgements, as they are in any NIST or ISO risk 
 An event's risk is its findings' values added up, capped at 100: NIST SP 800-30 risk aggregation, where several moderate risks that materialise together can make a higher one (Chapter 2, p. 13). NIST describes aggregation but prescribes no formula; the sum is TraceForge's choice. Its level is the Table I-3 level of that total, so an event is never rated below its worst finding. There is no baseline: an event no rule or model flags is 0, Very Low. Every factor is stored with its explanation, and ML findings carry their drivers (e.g. "time since last connection was 181x shorter than this device's historical baseline").
 
 **Incidents and cases.** An incident opens when risk reaches NIST **High** (80+, Table I-3: a severe or catastrophic adverse effect), either from one event or **aggregated over one device's findings within 24 hours**, so Low and Moderate findings that are harmless alone still escalate together. Later events on the same machine join an active incident within 30 minutes if they involve a device already in it or are themselves suspicious; routine Very Low and Low events are never dragged in. A device's risk belongs to the whole attachment: typing reports and the disconnect carry the riskiest event of the same attachment forward (its factors are copied, tagged with the event they came from) and add their own, so a clean typing report cannot reset a suspicious keyboard and an injection found while typing does not vanish at unplug. Incidents on different machines within 24 hours that involve the same device, or a device presenting the same serial number, are grouped into a case. A device that has an open incident and then appears on another machine opens an incident there as well, even if that connection looks normal on its own. The dashboard shows the case and links its incidents. Investigators can set an incident to open / investigating / resolved and attach notes; resolved incidents stop collecting events.
+
+</details>
 
 ## Device trust
 
