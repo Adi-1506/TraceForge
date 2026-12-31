@@ -2,6 +2,7 @@ import base64
 import json
 from types import SimpleNamespace
 
+import pytest
 import requests
 
 from agent import backends
@@ -183,3 +184,27 @@ def test_old_plaintext_spool_is_read_and_resealed(tmp_path):
     spool.write_text('{"n": 1}\n')
     s = Sender("http://srv", "key1", spool, session=FakeSession(), hostname="PC-1")
     assert [p["n"] for p in s.queue] == [1] and spool.read_text().startswith("v1:")
+
+
+@pytest.mark.parametrize("status", [408, 425, 429, 503])
+def test_retryable_response_preserves_unsent_suffix_across_restart(tmp_path, status):
+    spool = tmp_path / "spool.jsonl"
+    attempts = []
+
+    def post(url, json, **kwargs):
+        attempts.append(json["n"])
+        if len(attempts) == 1:
+            return SimpleNamespace(status_code=200, json=lambda: {"risk_score": 5, "risk_level": "low"})
+        return SimpleNamespace(status_code=status, text="retry later")
+
+    sender = Sender("http://srv", "key1", spool, session=SimpleNamespace(post=post))
+    sender.queue.extend([{"n": 1}, {"n": 2}, {"n": 3}])
+    assert len(sender.flush()) == 1
+    assert attempts == [1, 2]
+
+    session = FakeSession()
+    session.up = True
+    restarted = Sender("http://srv", "key1", spool, session=session)
+    restarted.flush()
+    assert session.sent == [{"n": 2}, {"n": 3}]
+    assert not spool.exists()

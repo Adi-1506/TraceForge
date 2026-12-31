@@ -184,8 +184,8 @@ class Sender:
             if resp.status_code in (401, 403):
                 print("server rejected the API key; set TRACEFORGE_API_KEY. Events stay spooled.")
                 break
-            if resp.status_code >= 500:
-                print(f"server error {resp.status_code}; {len(self.queue)} event(s) spooled")
+            if resp.status_code in (408, 425, 429) or resp.status_code >= 500:
+                print(f"retrying later after HTTP {resp.status_code}; {len(self.queue)} event(s) spooled")
                 break
             self.queue.popleft()
             if resp.status_code >= 400:
